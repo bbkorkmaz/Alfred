@@ -71,8 +71,6 @@ kotlin {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-    // Banka mesajları (SMS / bildirim okuma) için bildirim ve izin yardımcıları
-    implementation("androidx.core:core:1.13.1")
 }
 
 flutter {

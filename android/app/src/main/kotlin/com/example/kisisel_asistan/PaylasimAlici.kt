@@ -12,7 +12,7 @@ class PaylasimAlici : Activity() {
             if (intent?.action == Intent.ACTION_SEND) {
                 val metin = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() ?: ""
                 val konu = intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: ""
-                BankaKuyrugu.ekle(applicationContext, if (konu.isBlank()) metin else "$konu\n$metin", konu, "paylasim", kontrol = false)
+                BankaKuyrugu.ekle(applicationContext, if (konu.isBlank()) metin else "$konu\n$metin", konu, "paylasim")
             }
             packageManager.getLaunchIntentForPackage(packageName)?.let {
                 it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)

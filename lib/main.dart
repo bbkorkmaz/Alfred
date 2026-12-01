@@ -1216,10 +1216,14 @@ class BankaMesaji {
   final DateTime? kesim;
   final double? tutar;
   final double? asgari;
+  final String? son4; // kartın son 4 hanesi (mesajda geçiyorsa)
 
-  const BankaMesaji({required this.banka, this.sonOdeme, this.kesim, this.tutar, this.asgari});
+  const BankaMesaji({required this.banka, this.sonOdeme, this.kesim, this.tutar, this.asgari, this.son4});
 
   String get bankaAdi => bankaAdlari[banka] ?? 'Banka';
+
+  // Kartla eşleştirme anahtarı: banka biliniyorsa banka, değilse kartın son 4 hanesi
+  String get eslesme => banka.isNotEmpty ? banka : (son4 == null ? '' : 'son4:$son4');
 }
 
 DateTime? _bankaTarihi(Match? m) {
@@ -1253,7 +1257,8 @@ BankaMesaji? bankaMesajiniCoz(String metin, String gonderen) {
   final bool ekstreSozu = n.contains('hesap ozet') || n.contains('ekstre') || n.contains('donem borc') || n.contains('son odeme');
   if (sonOdeme == null && kesim == null && !(banka.isNotEmpty && ekstreSozu)) return null;
   if (banka.isEmpty && sonOdeme == null) return null;
-  return BankaMesaji(banka: banka, sonOdeme: sonOdeme, kesim: kesim, tutar: tutar, asgari: asgari);
+  final String? son4 = RegExp(r"(\d{4})(?: no.?lu kart|'?[a-z]{0,3} biten| ile biten)").firstMatch(n)?.group(1);
+  return BankaMesaji(banka: banka, sonOdeme: sonOdeme, kesim: kesim, tutar: tutar, asgari: asgari, son4: son4);
 }
 
 class KrediBorcu {
@@ -2472,10 +2477,8 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
   final GlobalKey _vurguAnahtari = GlobalKey();
   final GlobalKey _ajandaGunKartiAnahtari = GlobalKey(); // seçili günün etkinlik kartı (özet bildiriminden gelince kaydırılır)
 
-  // Banka mesajları (SMS, bildirim, paylaş)
+  // Banka mesajları ("Paylaş → Alfred")
   bool _bankaIsleniyor = false;
-  bool? _smsIzni;
-  bool? _bildirimErisimi;
 
   // Gecikmeli kayıt
   Timer? _kayitZamanlayici;
@@ -2883,17 +2886,17 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       _snack('${b.bankaAdi} ekstre mesajı geldi ama Finans\'ta kayıtlı kredi kartı yok.');
       return;
     }
-    KrediKarti? kart = _bankaKartiniBul(b.banka);
+    KrediKarti? kart = _bankaKartiniBul(b.eslesme);
     if (kart == null) {
       // Bir kez sorulur; seçim karta kaydedilir
       final String? secilen = await showDialog<String>(
         context: context,
         builder: (ctx) => SimpleDialog(
-          title: Text('${b.bankaAdi} mesajı hangi kartın?'),
+          title: Text(b.banka.isNotEmpty ? '${b.bankaAdi} mesajı hangi kartın?' : (b.son4 != null ? '${b.son4} ile biten kart hangisi?' : 'Bu mesaj hangi kartın?')),
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-              child: Text(b.banka.isEmpty ? 'Bu mesajın hangi karta ait olduğunu seç.' : 'Bir kez seçmen yeterli; sonraki ${b.bankaAdi} mesajları bu karta işlenir.', style: TextStyle(fontSize: 13, color: gri(600))),
+              child: Text(b.eslesme.isEmpty ? 'Bu mesajın hangi karta ait olduğunu seç.' : 'Bir kez seçmen yeterli; sonraki ${b.banka.isNotEmpty ? '${b.bankaAdi} mesajları' : '${b.son4} ile biten kartın mesajları'} bu karta işlenir.', style: TextStyle(fontSize: 13, color: gri(600))),
             ),
             for (final k in krediKartiListesi) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, k.id), child: Text('💳 ${k.kartAdi}')),
             SimpleDialogOption(onPressed: () => Navigator.pop(ctx), child: Text('Yoksay', style: TextStyle(color: gri(600)))),
@@ -2903,11 +2906,11 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       if (secilen == null || !mounted) return;
       kart = krediKartiListesi.where((k) => k.id == secilen).firstOrNull;
       if (kart == null) return;
-      if (b.banka.isNotEmpty) {
+      if (b.eslesme.isNotEmpty) {
         for (final k in krediKartiListesi) {
-          if (k.banka == b.banka) k.banka = '';
+          if (k.banka == b.eslesme) k.banka = '';
         }
-        kart.banka = b.banka;
+        kart.banka = b.eslesme;
       }
     }
     final KrediKarti hedef = kart;
@@ -2964,23 +2967,6 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
     });
     _bildirimleriYenile();
     _snack('${hedef.kartAdi}: son ödeme ${DateFormat('d MMMM', 'tr_TR').format(vade)} olarak ayarlandı.');
-  }
-
-  Future<void> _bankaIzinleriniYenile() async {
-    if (kIsWeb) return;
-    try {
-      final bool? sms = await _bankaKanali.invokeMethod<bool>('smsIzniVar');
-      final bool? bildirim = await _bankaKanali.invokeMethod<bool>('bildirimErisimiVar');
-      if (!mounted) return;
-      if (sms != _smsIzni || bildirim != _bildirimErisimi) {
-        setState(() {
-          _smsIzni = sms;
-          _bildirimErisimi = bildirim;
-        });
-      }
-    } catch (e) {
-      debugPrint('Banka izinleri okunamadı: $e');
-    }
   }
 
   Future<void> _widgetBekleyenleriUygula() async {
@@ -5316,7 +5302,6 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       _bildirimIzinleriniKontrolEt();
       _bildirimleriYenile();
       _widgetBekleyenleriUygula().then((_) => _bildirimYapildilariUygula()).then((_) => _bankaKuyrugunuIsle()).then((_) => _widgetVerisiniGuncelle());
-      _bankaIzinleriniYenile();
       // Klavye açıkken başka uygulamaya geçilip dönülünce Android klavyenin kapandığını bazen bildirmiyor;
       // sayfa klavye varmış gibi kısa kalıyordu. Klavyeyi açıkça kapatmak ekran ölçüsünü tazeler.
       SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
@@ -8452,7 +8437,6 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
   }
 
   void _bildirimSayfasiniAc() {
-    _bankaIzinleriniYenile();
     _altSayfaAc('Bildirimler', () {
       final String izinMetni = _bildirimIzniVar == null ? 'Kontrol ediliyor…' : (_bildirimIzniVar == true ? 'Açık • bildirim ayarlarını açmak için dokun' : 'Kapalı • dokunup izin ver');
       final DateTime? testZamani = _testZamani;
@@ -8694,45 +8678,17 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 16),
         Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 8),
+          padding: const EdgeInsets.only(left: 4, bottom: 0),
           child: Text('BANKA MESAJLARI', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: gri(600), letterSpacing: 0.5)),
-        ),
-        _beyazKart(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Column(
-            children: [
-              _ayarSatiri(
-                ikon: Icons.sms_outlined,
-                renk: _turRengi('Kredi Kartı'),
-                baslik: 'SMS\'leri oku',
-                alt: _smsIzni == true ? 'Açık • bankaların ekstre ve son ödeme SMS\'leri okunur' : 'Kapalı • dokunup izin ver',
-                sagIkon: _smsIzni == true ? Icons.check_circle_outline : Icons.chevron_right,
-                onTap: () async {
-                  await _bankaKanali.invokeMethod('smsIzniIste');
-                  await Future.delayed(const Duration(seconds: 1));
-                  _bankaIzinleriniYenile();
-                },
-              ),
-              _ayarAyraci(),
-              _ayarSatiri(
-                ikon: Icons.mark_email_unread_outlined,
-                renk: _turRengi('Kredi Kartı'),
-                baslik: 'Bildirimleri oku (e-posta)',
-                alt: _bildirimErisimi == true ? 'Açık • banka e-postalarının bildirimleri okunur' : 'Kapalı • dokun, listede Alfred\'i aç',
-                sagIkon: Icons.open_in_new,
-                onTap: () => _bankaKanali.invokeMethod('bildirimErisimiAc'),
-              ),
-            ],
-          ),
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 10, 4, 0),
           child: Text(
-            'Bankandan ekstre ya da son ödeme mesajı gelince Alfred sana sorar ve onaylarsan o ayın son ödeme tarihini kartına işler. '
-            'Şimdilik tanınan bankalar: Vakıfbank, TEB, Akbank, İş Bankası. Kartın adında banka adı geçmiyorsa ilk mesajda hangi kart olduğu bir kez sorulur.\n\n'
-            'E-posta için elle yol: e-postadaki ekstre cümlesini seçip Paylaş → Alfred.\n\n'
-            'Mesajlar yalnızca telefonda işlenir, hiçbir yere gönderilmez. Alfred\'i GitHub\'dan kurduysan Android bu izinleri "kısıtlı ayar" olarak engelleyebilir: '
-            'Ayarlar → Uygulamalar → Alfred → sağ üstteki ⋮ → "Kısıtlı ayarlara izin ver" deyip tekrar dene.',
+            'Bankandan gelen ekstre SMS\'ini ya da e-postadaki ekstre cümlesini seçip Paylaş → Alfred ile gönder. '
+            'Alfred son ödeme tarihini (varsa tutarı da) bulur, sana gösterir; onaylarsan o ayın son ödeme tarihini kartına işler.\n\n'
+            'Tanınan bankalar: Vakıfbank, TEB, Akbank, İş Bankası (başka bankalarda da "son ödeme tarihi" geçen metinler okunur). '
+            'Kartın adında banka adı geçmiyorsa ilk seferde hangi kart olduğu bir kez sorulur.\n\n'
+            'Mesajlar yalnızca telefonda işlenir. Ekstre hiç girilmese de kartlarının son ödeme gününde hatırlatma gelir.',
             style: TextStyle(fontSize: 12, height: 1.4, color: gri(700)),
           ),
         ),

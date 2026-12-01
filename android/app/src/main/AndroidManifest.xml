@@ -3,8 +3,6 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-    <!-- Banka ekstre / son ödeme SMS'lerini okumak için -->
-    <uses-permission android:name="android.permission.RECEIVE_SMS"/>
     <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
     <application
@@ -42,26 +40,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- ===== Banka mesajları: SMS, bildirim (e-posta), Paylaş ===== -->
-        <receiver
-            android:name=".BankaSmsAlici"
-            android:exported="true"
-            android:permission="android.permission.BROADCAST_SMS">
-            <intent-filter>
-                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
-            </intent-filter>
-        </receiver>
-
-        <service
-            android:name=".BankaBildirimDinleyici"
-            android:exported="true"
-            android:label="Alfred banka bildirimleri"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
-
+        <!-- ===== Paylaş → Alfred (banka ekstre metni) ===== -->
         <activity
             android:name=".PaylasimAlici"
             android:exported="true"
