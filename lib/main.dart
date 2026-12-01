@@ -470,7 +470,8 @@ Future<void> bildirimdenYapildiKaydet(int? bildirimNo, String? payload) async {
       await flutterLocalNotificationsPlugin.initialize(const InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher')));
     }
     final List<String> p = (payload ?? '').split('|');
-    if (p.length < 4 || p[0] != 'etkinlik') return;
+    final bool kartOdemesi = p.length >= 4 && p[0] == 'finans' && p[1] == 'kart';
+    if (!kartOdemesi && (p.length < 4 || p[0] != 'etkinlik')) return;
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
     dynamic ham;
@@ -480,10 +481,14 @@ Future<void> bildirimdenYapildiKaydet(int? bildirimNo, String? payload) async {
       ham = [];
     }
     final List<Map<String, dynamic>> kuyruk = ham is List ? ham.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList() : [];
-    kuyruk.add({'e': p[1], 'a': '${p[2]}|${p[3]}', 'pr': p.length > 4 ? p[4] : ''});
+    if (kartOdemesi) {
+      kuyruk.add({'t': 'kart', 'k': p[2], 'ay': p[3], 'pr': p.length > 4 ? p[4] : ''});
+    } else {
+      kuyruk.add({'e': p[1], 'a': '${p[2]}|${p[3]}', 'pr': p.length > 4 ? p[4] : ''});
+    }
     await prefs.setString('yapildi_bekleyen', jsonEncode(kuyruk));
     if (bildirimNo != null) await flutterLocalNotificationsPlugin.cancel(bildirimNo);
-    await ertelenenleriIptalEt(etkinlikId: p[1], anahtar: '${p[2]}|${p[3]}');
+    if (!kartOdemesi) await ertelenenleriIptalEt(etkinlikId: p[1], anahtar: '${p[2]}|${p[3]}');
     if (_anaIzolatta) bildirimYapildiSinyali.value++;
   } catch (e) {
     debugPrint('Yapıldı kaydedilemedi: $e');
@@ -1145,19 +1150,28 @@ class KrediKarti {
   String kartAdi;
   double limit;
   String sonOdemeGunu;
+  bool hatirlatHerAy; // ekstre girilmese de son ödeme gününde hatırlat
+  String banka; // banka mesajlarıyla eşleştirme ('vakif', 'teb', 'akbank', 'isbank'); boşsa kart adına bakılır
+  Map<String, String> ozelVade; // 'yyyy-MM' -> 'yyyy-MM-dd': banka mesajından gelen o ayın gerçek son ödeme tarihi
 
   KrediKarti({
     required this.id,
     required this.kartAdi,
     required this.limit,
     this.sonOdemeGunu = '25',
-  });
+    this.hatirlatHerAy = true,
+    this.banka = '',
+    Map<String, String>? ozelVade,
+  }) : ozelVade = ozelVade ?? {};
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'kartAdi': kartAdi,
         'limit': limit,
         'sonOdemeGunu': sonOdemeGunu,
+        'hatirlatHerAy': hatirlatHerAy,
+        if (banka.isNotEmpty) 'banka': banka,
+        if (ozelVade.isNotEmpty) 'ozelVade': ozelVade,
       };
 
   factory KrediKarti.fromJson(Map<String, dynamic> j) => KrediKarti(
@@ -1165,7 +1179,81 @@ class KrediKarti {
         kartAdi: j['kartAdi'],
         limit: (j['limit'] as num).toDouble(),
         sonOdemeGunu: j['sonOdemeGunu'] ?? '25',
+        hatirlatHerAy: j['hatirlatHerAy'] != false,
+        banka: (j['banka'] ?? '').toString(),
+        ozelVade: (j['ozelVade'] is Map) ? (j['ozelVade'] as Map).map((k, v) => MapEntry(k.toString(), v.toString())) : {},
       );
+}
+
+// ---------- Banka mesajı okuyucu ----------
+// SMS, bildirim (ör. Gmail) ve "Paylaş" ile gelen banka metinlerinden ekstre bilgisini çıkarır.
+
+const MethodChannel _bankaKanali = MethodChannel('alfred/banka');
+
+const Map<String, String> bankaAdlari = {'vakif': 'Vakıfbank', 'teb': 'TEB', 'akbank': 'Akbank', 'isbank': 'İş Bankası'};
+
+// Kart adında ya da mesajda bu kelimelerden biri geçiyorsa o bankaya aittir (Türkçe karakterler sadeleştirilmiş)
+const Map<String, List<String>> bankaAnahtarlari = {
+  'vakif': ['vakif'],
+  'teb': ['teb', 'cepteteb'],
+  'akbank': ['akbank', 'axess', 'wings'],
+  'isbank': ['is bankasi', 'isbank', 'iscep', 'maximum'],
+};
+
+String bankaNormal(String s) {
+  String t = s.replaceAll('İ', 'i').replaceAll('I', 'ı').toLowerCase();
+  const Map<String, String> harf = {'ı': 'i', 'ş': 's', 'ğ': 'g', 'ü': 'u', 'ö': 'o', 'ç': 'c', '\u0307': '', '\n': ' '};
+  harf.forEach((k, v) => t = t.replaceAll(k, v));
+  return t.replaceAll(RegExp(r'\s+'), ' ');
+}
+
+// Kelime olarak geçiyor mu ('teb' -> 'tebrik' sayılmaz)
+bool bankaKelimesiVar(String normalMetin, String kelime) => RegExp('(^|[^a-z])${RegExp.escape(kelime)}([^a-z]|\$)').hasMatch(normalMetin);
+
+class BankaMesaji {
+  final String banka; // bankaAdlari anahtarı; bilinmiyorsa boş
+  final DateTime? sonOdeme;
+  final DateTime? kesim;
+  final double? tutar;
+  final double? asgari;
+
+  const BankaMesaji({required this.banka, this.sonOdeme, this.kesim, this.tutar, this.asgari});
+
+  String get bankaAdi => bankaAdlari[banka] ?? 'Banka';
+}
+
+DateTime? _bankaTarihi(Match? m) {
+  if (m == null) return null;
+  final int? g = int.tryParse(m.group(1)!), a = int.tryParse(m.group(2)!), y = int.tryParse(m.group(3)!);
+  if (g == null || a == null || y == null || a < 1 || a > 12 || g < 1 || g > 31) return null;
+  return DateTime(y, a, g);
+}
+
+double? _bankaTutari(Match? m) {
+  if (m == null) return null;
+  return double.tryParse(m.group(1)!.replaceAll('.', '').replaceAll(',', '.'));
+}
+
+BankaMesaji? bankaMesajiniCoz(String metin, String gonderen) {
+  final String n = bankaNormal('$gonderen $metin');
+  String banka = '';
+  for (final e in bankaAnahtarlari.entries) {
+    if (e.value.any((k) => bankaKelimesiVar(n, k))) {
+      banka = e.key;
+      break;
+    }
+  }
+  const String tarih = r'(\d{1,2})[./](\d{1,2})[./](\d{4})';
+  final DateTime? sonOdeme = _bankaTarihi(RegExp('son odeme tarihi[^0-9]{0,25}$tarih').firstMatch(n));
+  final DateTime? kesim = _bankaTarihi(RegExp('$tarih (?:tarihinde kesil|tarihli hesap ozet|tarihli ekstre)').firstMatch(n)) ??
+      _bankaTarihi(RegExp('(?:hesap kesim|kesim) tarihi[^0-9]{0,25}$tarih').firstMatch(n));
+  const String para = r'([0-9][0-9.]*,[0-9]{2})';
+  final double? tutar = _bankaTutari(RegExp('(?:donem borcunuz|donem borcu|ekstre tutari|ekstre borcunuz|hesap ozeti tutari)[^0-9]{0,15}$para').firstMatch(n));
+  final double? asgari = _bankaTutari(RegExp('(?:en az odeme tutari|asgari odeme tutari)[^0-9]{0,15}$para').firstMatch(n));
+  final bool ekstreSozu = n.contains('hesap ozet') || n.contains('ekstre') || n.contains('donem borc') || n.contains('son odeme');
+  if (sonOdeme == null && kesim == null && !(banka.isNotEmpty && ekstreSozu)) return null;
+  if (banka.isEmpty && sonOdeme == null) return null;
+  return BankaMesaji(banka: banka, sonOdeme: sonOdeme, kesim: kesim, tutar: tutar, asgari: asgari);
 }
 
 class KrediBorcu {
@@ -2384,6 +2472,11 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
   final GlobalKey _vurguAnahtari = GlobalKey();
   final GlobalKey _ajandaGunKartiAnahtari = GlobalKey(); // seçili günün etkinlik kartı (özet bildiriminden gelince kaydırılır)
 
+  // Banka mesajları (SMS, bildirim, paylaş)
+  bool _bankaIsleniyor = false;
+  bool? _smsIzni;
+  bool? _bildirimErisimi;
+
   // Gecikmeli kayıt
   Timer? _kayitZamanlayici;
   String _sonKaydedilenJson = '';
@@ -2466,6 +2559,13 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
     _widgetTiklamasiniKur();
     bildirimTiklamasi.addListener(_bildirimDinleyicisi);
     bildirimYapildiSinyali.addListener(_bildirimYapildilariUygula);
+    // Uygulama açıkken yeni banka mesajı (SMS, bildirim) gelince Android haber verir
+    if (!kIsWeb) {
+      _bankaKanali.setMethodCallHandler((call) async {
+        if (call.method == 'kuyrukDegisti') await _bankaKuyrugunuIsle();
+        return null;
+      });
+    }
     _yukle();
   }
 
@@ -2711,6 +2811,14 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
           kalan.add(oge); // başka profile ait; o profil açılınca uygulanır
           continue;
         }
+        if (oge['t'] == 'kart') {
+          final KrediKarti? kart = krediKartiListesi.where((k) => k.id == oge['k']).firstOrNull;
+          if (kart != null) {
+            _kartAyiniOdendiYap(kart, '${oge['ay']}');
+            degisti = true;
+          }
+          continue;
+        }
         final Etkinlik? e = etkinlikListesi.where((x) => x.id == oge['e']).firstOrNull;
         final String anahtar = (oge['a'] as String?) ?? '';
         if (e != null && anahtar.isNotEmpty && !e.yapilanlar.contains(anahtar)) {
@@ -2725,6 +2833,153 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       }
     } catch (e) {
       debugPrint('Bildirimden yapıldı uygulanamadı: $e');
+    }
+  }
+
+  // Android tarafının biriktirdiği banka mesajlarını (SMS, bildirim, paylaş) okuyup sırayla işler
+  Future<void> _bankaKuyrugunuIsle() async {
+    if (kIsWeb || !_yuklendi || !mounted || _bankaIsleniyor) return;
+    _bankaIsleniyor = true;
+    try {
+      final String? ham = await _bankaKanali.invokeMethod<String>('bekleyenler');
+      if (ham == null || ham.length < 3) return;
+      final dynamic liste = jsonDecode(ham);
+      if (liste is! List) return;
+      final prefs = await SharedPreferences.getInstance();
+      final List<String> islenen = prefs.getStringList('banka_islenen') ?? [];
+      for (final dynamic o in liste) {
+        if (o is! Map || !mounted) continue;
+        final String metin = '${o['m'] ?? ''}';
+        final String gonderen = '${o['g'] ?? ''}';
+        final bool paylasim = o['k'] == 'paylasim';
+        final DateTime alinma = DateTime.fromMillisecondsSinceEpoch((o['z'] as num?)?.toInt() ?? DateTime.now().millisecondsSinceEpoch);
+        final BankaMesaji? b = bankaMesajiniCoz(metin, gonderen);
+        if (b == null) {
+          if (paylasim) _snack('Paylaşılan metinde son ödeme tarihi ya da ekstre bilgisi bulunamadı.');
+          continue;
+        }
+        await _bankaMesajiniUygula(b, alinma, islenen, paylasim);
+      }
+      await prefs.setStringList('banka_islenen', islenen.length > 60 ? islenen.sublist(islenen.length - 60) : islenen);
+    } catch (e) {
+      debugPrint('Banka mesajları işlenemedi: $e');
+    } finally {
+      _bankaIsleniyor = false;
+    }
+  }
+
+  KrediKarti? _bankaKartiniBul(String banka) {
+    if (banka.isEmpty) return null;
+    final List<KrediKarti> secili = krediKartiListesi.where((k) => k.banka == banka).toList();
+    if (secili.length == 1) return secili.first;
+    final List<String> kelimeler = bankaAnahtarlari[banka] ?? const [];
+    final List<KrediKarti> adla = krediKartiListesi.where((k) => k.banka.isEmpty && kelimeler.any((w) => bankaKelimesiVar(bankaNormal(k.kartAdi), w))).toList();
+    return adla.length == 1 ? adla.first : null;
+  }
+
+  Future<void> _bankaMesajiniUygula(BankaMesaji b, DateTime alinma, List<String> islenen, bool paylasim) async {
+    if (!mounted) return;
+    if (krediKartiListesi.isEmpty) {
+      _snack('${b.bankaAdi} ekstre mesajı geldi ama Finans\'ta kayıtlı kredi kartı yok.');
+      return;
+    }
+    KrediKarti? kart = _bankaKartiniBul(b.banka);
+    if (kart == null) {
+      // Bir kez sorulur; seçim karta kaydedilir
+      final String? secilen = await showDialog<String>(
+        context: context,
+        builder: (ctx) => SimpleDialog(
+          title: Text('${b.bankaAdi} mesajı hangi kartın?'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(b.banka.isEmpty ? 'Bu mesajın hangi karta ait olduğunu seç.' : 'Bir kez seçmen yeterli; sonraki ${b.bankaAdi} mesajları bu karta işlenir.', style: TextStyle(fontSize: 13, color: gri(600))),
+            ),
+            for (final k in krediKartiListesi) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, k.id), child: Text('💳 ${k.kartAdi}')),
+            SimpleDialogOption(onPressed: () => Navigator.pop(ctx), child: Text('Yoksay', style: TextStyle(color: gri(600)))),
+          ],
+        ),
+      );
+      if (secilen == null || !mounted) return;
+      kart = krediKartiListesi.where((k) => k.id == secilen).firstOrNull;
+      if (kart == null) return;
+      if (b.banka.isNotEmpty) {
+        for (final k in krediKartiListesi) {
+          if (k.banka == b.banka) k.banka = '';
+        }
+        kart.banka = b.banka;
+      }
+    }
+    final KrediKarti hedef = kart;
+    final DateTime vade = b.sonOdeme ?? _sonrakiKartVadesi(hedef, b.kesim ?? alinma);
+    final String ay = _ayAnahtari(vade);
+    final String vadeMetni = DateFormat('yyyy-MM-dd').format(vade);
+    final String imza = '${hedef.id}|$vadeMetni|${b.tutar ?? ''}';
+    if (islenen.contains(imza) && !paylasim) return;
+
+    final FinansKalemi? ekstre = finansListesi.where((i) => !i.isGelir && i.kategori == 'Kredi Kartı Ekstresi' && i.kartId == hedef.id && i.ayYilAnahtari == ay).firstOrNull;
+    final List<String> satirlar = [
+      'Son ödeme: ${DateFormat('d MMMM yyyy, EEEE', 'tr_TR').format(vade)}${b.sonOdeme == null ? '\n(Mesajda tarih yok; kartın son ödeme gününe göre hesaplandı.)' : ''}',
+      if (b.kesim != null) 'Ekstre kesim: ${DateFormat('d MMMM yyyy', 'tr_TR').format(b.kesim!)}',
+      if (b.tutar != null) 'Dönem borcu: ${_tl(b.tutar!)}' else 'Tutar: girilmedi',
+      if (b.asgari != null) 'Asgari ödeme: ${_tl(b.asgari!)}',
+      if (ekstre != null && ekstre.odendiMi) '\nBu ayın ekstresi zaten ödendi olarak işaretli.',
+    ];
+    final bool? onay = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('${b.bankaAdi} • ${hedef.kartAdi}'),
+        content: Text('${satirlar.join('\n')}\n\nUygulanınca bu ayın son ödeme tarihi güncellenir ve hatırlatmalar buna göre kurulur.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Yoksay')),
+          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Uygula')),
+        ],
+      ),
+    );
+    islenen.add(imza);
+    if (onay != true || !mounted) {
+      setState(() {}); // kart eşleştirmesi seçildiyse kaydedilsin
+      return;
+    }
+    setState(() {
+      hedef.ozelVade[ay] = vadeMetni;
+      final double? tutar = b.tutar;
+      if (tutar != null) {
+        if (ekstre == null) {
+          finansListesi.add(FinansKalemi(
+            id: DateTime.now().microsecondsSinceEpoch.toString(),
+            baslik: 'Ekstre',
+            tutar: tutar,
+            kategori: 'Kredi Kartı Ekstresi',
+            isGelir: false,
+            tarih: vade,
+            kartId: hedef.id,
+            ayYilAnahtari: ay,
+          ));
+        } else if (!ekstre.odendiMi) {
+          ekstre.tutar = tutar;
+          ekstre.tarih = vade;
+        }
+      }
+    });
+    _bildirimleriYenile();
+    _snack('${hedef.kartAdi}: son ödeme ${DateFormat('d MMMM', 'tr_TR').format(vade)} olarak ayarlandı.');
+  }
+
+  Future<void> _bankaIzinleriniYenile() async {
+    if (kIsWeb) return;
+    try {
+      final bool? sms = await _bankaKanali.invokeMethod<bool>('smsIzniVar');
+      final bool? bildirim = await _bankaKanali.invokeMethod<bool>('bildirimErisimiVar');
+      if (!mounted) return;
+      if (sms != _smsIzni || bildirim != _bildirimErisimi) {
+        setState(() {
+          _smsIzni = sms;
+          _bildirimErisimi = bildirim;
+        });
+      }
+    } catch (e) {
+      debugPrint('Banka izinleri okunamadı: $e');
     }
   }
 
@@ -3260,6 +3515,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       _otomatikYedekAl();
       await _widgetBekleyenleriUygula();
       await _bildirimYapildilariUygula();
+      await _bankaKuyrugunuIsle();
       _widgetVerisiniGuncelle();
       final String? bekleyen = _bekleyenKisayol;
       if (bekleyen != null && mounted) {
@@ -3554,6 +3810,55 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
         t.odenenAylar[e.ayYilAnahtari] = durum ?? gecmisAy;
       }
     }
+  }
+
+  // Kartın o ayki son ödeme tarihi: banka mesajından gelen tarih varsa o, yoksa karttaki son ödeme günü
+  DateTime _kartVadesi(KrediKarti kart, String ay) {
+    final DateTime? ozel = DateTime.tryParse(kart.ozelVade[ay] ?? '');
+    if (ozel != null) return DateTime(ozel.year, ozel.month, ozel.day);
+    final DateTime a = DateTime.parse('$ay-01');
+    final int aySonu = DateTime(a.year, a.month + 1, 0).day;
+    return DateTime(a.year, a.month, _gunSinirla(kart.sonOdemeGunu, aySonu));
+  }
+
+  // Bir tarihten (ekstre kesimi) sonraki ilk son ödeme günü
+  DateTime _sonrakiKartVadesi(KrediKarti kart, DateTime referans) {
+    final DateTime gun = DateTime(referans.year, referans.month, referans.day);
+    for (int k = 0; k < 3; k++) {
+      final DateTime v = _kartVadesi(kart, _ayAnahtari(DateTime(gun.year, gun.month + k, 1)));
+      if (v.isAfter(gun)) return v;
+    }
+    return _kartVadesi(kart, _ayAnahtari(DateTime(gun.year, gun.month + 1, 1)));
+  }
+
+  // Kartın o ayki ödemesini ödendi yapar: ekstre varsa ekstre, yoksa taksitler, ikisi de yoksa "tutar girilmedi" kaydı
+  void _kartAyiniOdendiYap(KrediKarti kart, String ay) {
+    final FinansKalemi? e = finansListesi.where((i) => !i.isGelir && i.kategori == 'Kredi Kartı Ekstresi' && i.kartId == kart.id && i.ayYilAnahtari == ay).firstOrNull;
+    if (e != null) {
+      if (!e.odendiMi) {
+        e.odendiMi = true;
+        _ekstreTaksitleriniGuncelle(e, true);
+      }
+      return;
+    }
+    final List<KartTaksiti> taksitler = _kartaAitTaksitleriGetir(kart.id, ay);
+    if (taksitler.isNotEmpty) {
+      for (final t in taksitler) {
+        t.odenenAylar[ay] = true;
+      }
+      return;
+    }
+    finansListesi.add(FinansKalemi(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      baslik: 'Ekstre',
+      tutar: 0,
+      kategori: 'Kredi Kartı Ekstresi',
+      isGelir: false,
+      odendiMi: true,
+      tarih: _kartVadesi(kart, ay),
+      kartId: kart.id,
+      ayYilAnahtari: ay,
+    ));
   }
 
   void _ekstreDurumDegistir(FinansKalemi e) {
@@ -3952,18 +4257,17 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
   }
 
   _Odeme _ekstreOdemesi(KrediKarti kart, FinansKalemi e, int taksitSayisi, int aySonu) {
-    final DateTime dt = DateTime.parse('$_secilenAyYil-01');
-    final int gun = _gunSinirla(kart.sonOdemeGunu, aySonu);
+    final DateTime vade = _kartVadesi(kart, _secilenAyYil);
     final Color kartRengi = _turRengi('Kredi Kartı');
     return _Odeme(
       baslik: '${kart.kartAdi} Ekstresi',
-      alt: taksitSayisi == 0 ? 'Kredi Kartı Ekstresi' : 'Ekstre • $taksitSayisi taksit dahil',
+      alt: e.tutar <= 0 ? 'Tutar girilmedi' : (taksitSayisi == 0 ? 'Kredi Kartı Ekstresi' : 'Ekstre • $taksitSayisi taksit dahil'),
       tutar: e.tutar,
       renk: kartRengi,
       nokta: kartRengi,
       ikon: Icons.credit_card,
-      gun: gun,
-      vade: DateTime(dt.year, dt.month, gun),
+      gun: vade.day,
+      vade: vade,
       odendi: e.odendiMi,
       onToggle: () async => _ekstreDurumDegistir(e),
       onTap: () => _islemEkleDialogGoster(mevcut: e),
@@ -3973,10 +4277,9 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
 
   // Taksitler ayrıca ödenemez: ekstre ödenince ödenmiş sayılır (onToggle yok)
   _Odeme _taksitOdemesi(KartTaksiti t, KrediKarti kart, int aySonu) {
-    final DateTime dt = DateTime.parse('$_secilenAyYil-01');
     final DateTime baslangic = DateTime.parse('${t.baslangicAyYil}-01');
     final int kacinci = _ayFarki(baslangic) + 1;
-    final int gun = _gunSinirla(kart.sonOdemeGunu, aySonu);
+    final DateTime vade = _kartVadesi(kart, _secilenAyYil);
     final Color kartRengi = _turRengi('Kredi Kartı');
     return _Odeme(
       baslik: t.baslik,
@@ -3985,8 +4288,8 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       renk: kartRengi,
       nokta: kartRengi,
       ikon: Icons.receipt_long,
-      gun: gun,
-      vade: DateTime(dt.year, dt.month, gun),
+      gun: vade.day,
+      vade: vade,
       odendi: t.odenenAylar[_secilenAyYil] == true,
       gecikmeGoster: false,
       onTap: () => _taksitDuzenleDialogGoster(t),
@@ -4039,7 +4342,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
     return '${finans ? 'Ödeme Hatırlatıcıları' : 'Etkinlik Hatırlatıcıları'} • $sesAdi';
   }
 
-  AndroidNotificationDetails _bildirimDetayi(String metin, {bool finans = false, bool ertele = true, bool yapildi = false}) {
+  AndroidNotificationDetails _bildirimDetayi(String metin, {bool finans = false, bool ertele = true, bool yapildi = false, String yapildiEtiketi = 'Yapıldı olarak işaretle'}) {
     return AndroidNotificationDetails(
       _kanalKimligi(finans),
       _kanalAdi(finans),
@@ -4057,7 +4360,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
           ? <AndroidNotificationAction>[
               // Uygulamayı açmadan, arka planda hemen erteler
               AndroidNotificationAction('ertele', 'Ertele (${ertelemeEtiketi(ertelemeDk)})', showsUserInterface: false, cancelNotification: false),
-              if (yapildi) const AndroidNotificationAction('yapildi', 'Yapıldı olarak işaretle', showsUserInterface: false, cancelNotification: true),
+              if (yapildi) AndroidNotificationAction('yapildi', yapildiEtiketi, showsUserInterface: false, cancelNotification: true),
             ]
           : null,
     );
@@ -4328,7 +4631,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       _ozetOdemeEkle(vade, ad, tutar);
       if (!finansBildirimAcik) return;
       final String baslik = profilEtiketi == null ? kategori : '$profilEtiketi • $kategori';
-      final String tutarMetni = gizlilikModu ? '' : ' • ${_tl(tutar)}';
+      final String tutarMetni = gizlilikModu ? '' : (tutar <= 0 ? ' • Tutar girilmedi' : ' • ${_tl(tutar)}');
       for (final h in finansHatirlatmalari) {
         final DateTime t = DateTime(vade.year, vade.month, vade.day - h.gun, h.saat ~/ 60, h.saat % 60);
         if (!t.isAfter(esik)) continue;
@@ -4364,7 +4667,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
 
       // 2) Kredi kartı: ekstre varsa ekstre, yoksa o ayın ödenmemiş taksitleri
       for (final kart in krediKartiListesi) {
-        final DateTime vade = DateTime(d.year, d.month, _gunSinirla(kart.sonOdemeGunu, aySonu));
+        final DateTime vade = _kartVadesi(kart, ay);
         final ekstreler = finansListesi.where((i) => !i.isGelir && i.kategori == 'Kredi Kartı Ekstresi' && i.kartId == kart.id && i.ayYilAnahtari == ay).toList();
         if (ekstreler.isNotEmpty) {
           final e = ekstreler.first;
@@ -4376,6 +4679,9 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
           if (odenmemis.isNotEmpty) {
             final double toplam = odenmemis.fold(0.0, (s, t) => s + t.aylikTutar);
             ekle(ad: '${kart.kartAdi} taksitleri', kategori: 'Kredi Kartı', tutar: toplam, vade: vade, payload: 'finans|kart|${kart.id}|$ay');
+          } else if (kart.hatirlatHerAy && _kartaAitTaksitleriGetir(kart.id, ay).isEmpty) {
+            // Ekstre girilmemiş: tutar bilinmese de son ödeme günü hatırlatılır
+            ekle(ad: '${kart.kartAdi} ekstresi', kategori: 'Kredi Kartı', tutar: 0, vade: vade, payload: 'finans|kart|${kart.id}|$ay');
           }
         }
       }
@@ -4664,7 +4970,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       final List<_PlanliBildirim> plan = secilen.take(350).toList();
 
       // Plan öncekiyle aynıysa telefona yeniden yazma
-      final String imza = 'ertele4|$ertelemeDk|$bildirimGuvenilirMod|${_kanalKimligi(false)}|${_kanalKimligi(true)}|${plan.map((b) => '${b.zaman.millisecondsSinceEpoch}|${b.baslik}|${b.metin}|${b.payload}|${b.finans}').join('\n')}';
+      final String imza = 'ertele5|$ertelemeDk|$bildirimGuvenilirMod|${_kanalKimligi(false)}|${_kanalKimligi(true)}|${plan.map((b) => '${b.zaman.millisecondsSinceEpoch}|${b.baslik}|${b.metin}|${b.payload}|${b.finans}').join('\n')}';
       if (imza == _sonPlanImzasi) return;
 
       // Önceki planı temizle
@@ -4703,7 +5009,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
         final int id = kimlikUret(b);
         try {
           // UTC anı olarak verilir: telefonun saat dilimi ne olursa olsun doğru ana denk gelir
-          await (android as dynamic).zonedSchedule(id, b.baslik, b.metin, tz.TZDateTime.from(b.zaman, tz.UTC), _bildirimDetayi(b.metin, finans: b.finans, ertele: !b.ozet, yapildi: b.payload.startsWith('etkinlik|')), scheduleMode: mod, payload: b.payload);
+          await (android as dynamic).zonedSchedule(id, b.baslik, b.metin, tz.TZDateTime.from(b.zaman, tz.UTC), _bildirimDetayi(b.metin, finans: b.finans, ertele: !b.ozet, yapildi: b.payload.startsWith('etkinlik|') || b.payload.startsWith('finans|kart|'), yapildiEtiketi: b.payload.startsWith('finans|') ? 'Ödendi olarak işaretle' : 'Yapıldı olarak işaretle'), scheduleMode: mod, payload: b.payload);
         } catch (e) {
           hata = 'Bildirim planlanamadı: $e';
           break;
@@ -5009,7 +5315,8 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       _copuTemizle();
       _bildirimIzinleriniKontrolEt();
       _bildirimleriYenile();
-      _widgetBekleyenleriUygula().then((_) => _bildirimYapildilariUygula()).then((_) => _widgetVerisiniGuncelle());
+      _widgetBekleyenleriUygula().then((_) => _bildirimYapildilariUygula()).then((_) => _bankaKuyrugunuIsle()).then((_) => _widgetVerisiniGuncelle());
+      _bankaIzinleriniYenile();
       // Klavye açıkken başka uygulamaya geçilip dönülünce Android klavyenin kapandığını bazen bildirmiyor;
       // sayfa klavye varmış gibi kısa kalıyordu. Klavyeyi açıkça kapatmak ekran ölçüsünü tazeler.
       SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
@@ -8145,6 +8452,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
   }
 
   void _bildirimSayfasiniAc() {
+    _bankaIzinleriniYenile();
     _altSayfaAc('Bildirimler', () {
       final String izinMetni = _bildirimIzniVar == null ? 'Kontrol ediliyor…' : (_bildirimIzniVar == true ? 'Açık • bildirim ayarlarını açmak için dokun' : 'Kapalı • dokunup izin ver');
       final DateTime? testZamani = _testZamani;
@@ -8382,6 +8690,50 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
                 style: TextStyle(fontSize: 12, height: 1.4, color: gri(700)),
               ),
             ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 8),
+          child: Text('BANKA MESAJLARI', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: gri(600), letterSpacing: 0.5)),
+        ),
+        _beyazKart(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(
+            children: [
+              _ayarSatiri(
+                ikon: Icons.sms_outlined,
+                renk: _turRengi('Kredi Kartı'),
+                baslik: 'SMS\'leri oku',
+                alt: _smsIzni == true ? 'Açık • bankaların ekstre ve son ödeme SMS\'leri okunur' : 'Kapalı • dokunup izin ver',
+                sagIkon: _smsIzni == true ? Icons.check_circle_outline : Icons.chevron_right,
+                onTap: () async {
+                  await _bankaKanali.invokeMethod('smsIzniIste');
+                  await Future.delayed(const Duration(seconds: 1));
+                  _bankaIzinleriniYenile();
+                },
+              ),
+              _ayarAyraci(),
+              _ayarSatiri(
+                ikon: Icons.mark_email_unread_outlined,
+                renk: _turRengi('Kredi Kartı'),
+                baslik: 'Bildirimleri oku (e-posta)',
+                alt: _bildirimErisimi == true ? 'Açık • banka e-postalarının bildirimleri okunur' : 'Kapalı • dokun, listede Alfred\'i aç',
+                sagIkon: Icons.open_in_new,
+                onTap: () => _bankaKanali.invokeMethod('bildirimErisimiAc'),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 10, 4, 0),
+          child: Text(
+            'Bankandan ekstre ya da son ödeme mesajı gelince Alfred sana sorar ve onaylarsan o ayın son ödeme tarihini kartına işler. '
+            'Şimdilik tanınan bankalar: Vakıfbank, TEB, Akbank, İş Bankası. Kartın adında banka adı geçmiyorsa ilk mesajda hangi kart olduğu bir kez sorulur.\n\n'
+            'E-posta için elle yol: e-postadaki ekstre cümlesini seçip Paylaş → Alfred.\n\n'
+            'Mesajlar yalnızca telefonda işlenir, hiçbir yere gönderilmez. Alfred\'i GitHub\'dan kurduysan Android bu izinleri "kısıtlı ayar" olarak engelleyebilir: '
+            'Ayarlar → Uygulamalar → Alfred → sağ üstteki ⋮ → "Kısıtlı ayarlara izin ver" deyip tekrar dene.',
+            style: TextStyle(fontSize: 12, height: 1.4, color: gri(700)),
           ),
         ),
         if (_bildirimHatasi.isNotEmpty)
@@ -10330,7 +10682,21 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
     for (var kart in krediKartiListesi) {
       final ekstreler = _kartaAitEkstreler(filtrelenmis, kart.id);
       final taksitler = _kartaAitTaksitleriGetir(kart.id);
-      if (ekstreler.isEmpty && taksitler.isEmpty) continue;
+      if (ekstreler.isEmpty && taksitler.isEmpty) {
+        // Ekstre girilmemiş: bu ay ve sonrası için (ya da banka mesajı geldiyse) hatırlatma satırı
+        if (!kart.hatirlatHerAy || (ay.compareTo(_ayAnahtari(DateTime.now())) < 0 && !kart.ozelVade.containsKey(ay))) continue;
+        final _Odeme o = _kartBekleyenOdemesi(kart, ay);
+        liste.add(_Birim(
+          anahtar: 'kart:${kart.id}',
+          kategori: 'Kredi Kartı',
+          gun: o.gun,
+          tutar: 0,
+          odenen: 0,
+          ad: kart.kartAdi,
+          widgetlar: [_buildOdemeSatiri(o)],
+        ));
+        continue;
+      }
       final FinansKalemi? ekstre = ekstreler.isNotEmpty ? ekstreler.first : null;
       final double tutar = ekstre != null ? ekstre.tutar : taksitler.fold(0.0, (s, t) => s + t.aylikTutar);
       final double odenen = ekstre != null
@@ -10339,7 +10705,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       liste.add(_Birim(
         anahtar: 'kart:${kart.id}',
         kategori: 'Kredi Kartı',
-        gun: _gunSinirla(kart.sonOdemeGunu, aySonu),
+        gun: _kartVadesi(kart, ay).day,
         tutar: tutar,
         odenen: odenen,
         ad: kart.kartAdi,
@@ -10449,10 +10815,28 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
 
   // Bir kartın sekme içindeki görünümü: ekstre varsa ekstre satırı + altında taksit dökümü,
   // yoksa kart başlığı + altında tek tek taksit satırları (ekstre girilince ödenir)
+  // Ekstre ve taksit yokken kartın o ayki hatırlatma satırı ("tutar girilmedi")
+  _Odeme _kartBekleyenOdemesi(KrediKarti kart, String ay) {
+    final DateTime vade = _kartVadesi(kart, ay);
+    final Color kartRengi = _turRengi('Kredi Kartı');
+    return _Odeme(
+      baslik: '${kart.kartAdi} Ekstresi',
+      alt: kart.ozelVade.containsKey(ay) ? 'Tutar girilmedi • tarih banka mesajından' : 'Tutar girilmedi • dokunup ekstreyi gir',
+      tutar: 0,
+      renk: kartRengi,
+      nokta: kartRengi,
+      ikon: Icons.credit_card,
+      gun: vade.day,
+      vade: vade,
+      odendi: false,
+      onToggle: () async => setState(() => _kartAyiniOdendiYap(kart, ay)),
+      onTap: () => _islemEkleDialogGoster(baslangicKategori: 'Kredi Kartı Ekstresi', baslangicKartId: kart.id),
+    );
+  }
+
   List<Widget> _kartWidgetlari(KrediKarti kart, FinansKalemi? ekstre, List<KartTaksiti> taksitler, int aySonu) {
     final Color kartRengi = _turRengi('Kredi Kartı');
-    final DateTime dt = DateTime.parse('$_secilenAyYil-01');
-    final int gun = _gunSinirla(kart.sonOdemeGunu, aySonu);
+    final DateTime kartVadesi = _kartVadesi(kart, _secilenAyYil);
 
     if (ekstre != null) {
       return [
@@ -10509,7 +10893,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
               ),
             ),
             const SizedBox(width: 8),
-            Text('Son ödeme ${DateFormat('d MMM', 'tr_TR').format(DateTime(dt.year, dt.month, gun))}', style: TextStyle(fontSize: 11, color: gri(600))),
+            Text('Son ödeme ${DateFormat('d MMM', 'tr_TR').format(kartVadesi)}', style: TextStyle(fontSize: 11, color: gri(600))),
           ],
         ),
       ),
@@ -12627,11 +13011,13 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
     final formKey = GlobalKey<FormState>();
     final kartAdiCtrl = TextEditingController(text: kart.kartAdi);
     final sonOdemeGunuCtrl = TextEditingController(text: kart.sonOdemeGunu);
+    bool hatirlat = kart.hatirlatHerAy;
 
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      builder: (innerContext) => Padding(
+      builder: (innerContext) => StatefulBuilder(
+        builder: (innerContext, setModal) => Padding(
         padding: EdgeInsets.only(bottom: MediaQuery.of(innerContext).viewInsets.bottom),
         child: Container(
           constraints: BoxConstraints(maxHeight: MediaQuery.of(innerContext).size.height * 0.75),
@@ -12654,7 +13040,14 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
                           validator: (val) => val == null || val.isEmpty ? 'Bu alan boş bırakılamaz' : null,
                         ),
                         _sonOdemeGunuAlani(sonOdemeGunuCtrl),
-                        const SizedBox(height: 20),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          value: hatirlat,
+                          onChanged: (v) => setModal(() => hatirlat = v),
+                          title: const Text('Ekstre girilmese de hatırlat', style: TextStyle(fontSize: 14)),
+                          subtitle: const Text('Tutar girilmemiş olsa bile son ödeme gününde bildirim gelir.', style: TextStyle(fontSize: 12)),
+                        ),
+                        const SizedBox(height: 12),
                         ElevatedButton(
                           style: _anaDugmeStili,
                           onPressed: () {
@@ -12662,7 +13055,9 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
                               setState(() {
                                 kart.kartAdi = kartAdiCtrl.text;
                                 kart.sonOdemeGunu = sonOdemeGunuCtrl.text;
+                                kart.hatirlatHerAy = hatirlat;
                               });
+                              _bildirimleriYenile();
                               Navigator.of(innerContext).pop();
                             }
                           },
@@ -12677,6 +13072,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -13395,7 +13791,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _islemEkleDialogGoster({FinansKalemi? mevcut, String? baslangicKategori}) async {
+  Future<void> _islemEkleDialogGoster({FinansKalemi? mevcut, String? baslangicKategori, String? baslangicKartId}) async {
     final formKey = GlobalKey<FormState>();
     final baslikCtrl = TextEditingController(text: mevcut?.baslik ?? '');
     final tutarCtrl = TextEditingController(text: mevcut != null ? _sayiMetni(mevcut.tutar) : '');
@@ -13411,7 +13807,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
     }
     final ozelKategoriCtrl = TextEditingController(text: secilenKategori == 'Diğer (Özel)' && mevcut != null ? mevcut.kategori : '');
 
-    String? secilenKartId = mevcut?.kartId ?? (krediKartiListesi.isNotEmpty ? krediKartiListesi.first.id : null);
+    String? secilenKartId = mevcut?.kartId ?? baslangicKartId ?? (krediKartiListesi.isNotEmpty ? krediKartiListesi.first.id : null);
 
     final taksitSayisiCtrl = TextEditingController(text: '3');
     String taksitBaslangicAy = _secilenAyYil;
