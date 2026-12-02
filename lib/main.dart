@@ -257,6 +257,26 @@ class KlavyeGozlemcisi extends NavigatorObserver {
 
 final KlavyeGozlemcisi klavyeGozlemcisi = KlavyeGozlemcisi();
 
+// Açılır kutunun açık/kapalı durumunu tutar (ör. okun yönü için); durum kutuyla birlikte yaşar
+class AcikDurumTutucu extends StatefulWidget {
+  final bool baslangic;
+  final Widget Function(BuildContext context, bool acik, ValueChanged<bool> degisti) builder;
+
+  const AcikDurumTutucu({super.key, required this.baslangic, required this.builder});
+
+  @override
+  State<AcikDurumTutucu> createState() => _AcikDurumTutucuState();
+}
+
+class _AcikDurumTutucuState extends State<AcikDurumTutucu> {
+  late bool _acik = widget.baslangic;
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _acik, (v) {
+        if (mounted && v != _acik) setState(() => _acik = v);
+      });
+}
+
 class SesliYazi {
   final stt.SpeechToText _stt = stt.SpeechToText();
   bool dinliyor = false;
@@ -10186,7 +10206,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
 
   // Bir etkinliğin ekrandaki kutusu: her etkinlik aynı biçimde açılıp kapanır.
   // Başlıkta etkinlik adı ve "tamamlanan/toplam saat" yazar; açılınca saatler, fotoğraflar, Düzenle ve Sil görünür.
-  Widget _ajandaEtkinlikKutusu(List<_AjandaOlay> grup, {bool turAdi = false}) {
+  Widget _ajandaEtkinlikKutusu(List<_AjandaOlay> grup, {bool turAdi = false, bool tekBasina = false}) {
     final Etkinlik e = grup.first.etkinlik;
     final EtkinlikTuru tur = _turBul(e.turId);
     final Color renk = tur.renkVerisi;
@@ -10210,7 +10230,8 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
       data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
       child: Builder(builder: (tileContext) => ExpansionTile(
         key: ValueKey('etk_${e.id}_$gunAnahtari${vurgulu ? '_vurgu' : ''}'),
-        initiallyExpanded: _ajandaAcikMi('etk:$gunAnahtari:${e.id}', false),
+        // Türünde o gün tek etkinlikse açık gelir (elle kapatılırsa kapalı kalır)
+        initiallyExpanded: _ajandaAcikMi('etk:$gunAnahtari:${e.id}', tekBasina),
         onExpansionChanged: (v) {
           _ajandaAcikDurum['etk:$gunAnahtari:${e.id}'] = v;
           if (v) _acilanBolumuGoster(tileContext);
@@ -10549,7 +10570,7 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
             }
           }
         },
-        children: [for (final g in liste) _ajandaEtkinlikKutusu(g)],
+        children: [for (final g in liste) _ajandaEtkinlikKutusu(g, tekBasina: liste.length == 1)],
       );
     }).toList();
   }
@@ -11536,10 +11557,12 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: renk.withValues(alpha: 0.25)),
       ),
-      child: Builder(
-        builder: (tileContext) => ExpansionTile(
+      child: AcikDurumTutucu(
+        baslangic: acik,
+        builder: (tileContext, acikMi, degisti) => ExpansionTile(
           initiallyExpanded: acik,
           onExpansionChanged: (v) {
+            degisti(v);
             acikDegisti?.call(v);
             if (v) _acilanBolumuGoster(tileContext);
           },
@@ -11554,7 +11577,12 @@ class _AnaEkranState extends State<AnaEkran> with WidgetsBindingObserver {
             children: [
               Text(sagMetin, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: koyu)),
               const SizedBox(width: 6),
-              const Icon(Icons.expand_more, size: 18, color: Colors.grey),
+              // Açıkken yukarı, kapalıyken aşağı bakar
+              AnimatedRotation(
+                turns: acikMi ? 0.5 : 0,
+                duration: const Duration(milliseconds: 200),
+                child: const Icon(Icons.expand_more, size: 18, color: Colors.grey),
+              ),
             ],
           ),
           children: children,
